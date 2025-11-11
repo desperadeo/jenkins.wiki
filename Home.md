@@ -368,3 +368,113 @@ RUN git config --global http.sslVerify false
 # ==============================
 USER jenkins
 ```
+
+### Jenkins Job
+
+```
+#!/bin/bash
+
+set -e
+
+echo "==> Déploiement de la VM : $VM_NAME"
+export TF_VAR_vm_name="$VM_NAME"
+
+# Répertoires et fichiers
+WORKDIR="/tmp/terraform-${VM_NAME}"
+TFVARS_FILE="/terraform-tfvars/tfvars/${VM_NAME}.tfvars.json"
+STATE_FILE="/terraform-tfvars/states/${VM_NAME}.tfstate"
+
+# Chemins AWX
+AWX_URL="https://test-awx.lab-dcsr.unil.ch:30443"
+AWX_TOKEN="znZXD2LKwVMHh8sTLzmNsBCw1JKZzJ"
+AWX_INVENTORY_ID=2
+AWX_TEMPLATE_ID=9
+
+# Lecture de l'adresse IP depuis le tfvars
+VM_IP=$(jq -r ".vms[\"$VM_NAME\"].ip" "$TFVARS_FILE")
+if [[ -z "$VM_IP" || "$VM_IP" == "null" ]]; then
+  echo "❌ IP non définie dans $TFVARS_FILE pour $VM_NAME"
+  exit 1
+fi
+
+# Vérifie que le fichier tfvars existe
+if [[ ! -f "$TFVARS_FILE" ]]; then
+  echo "❌ Erreur : fichier tfvars ${VM_NAME}.tfvars.json non trouvé"
+  exit 1
+fi
+
+# Préparation du répertoire de travail
+rm -rf "$WORKDIR"
+mkdir -p "$WORKDIR"
+cp -r /var/jenkins_home/workspace/terraform-deploy/hypervisors/vsphere/* "$WORKDIR/"
+cd "$WORKDIR"
+
+# Supprimer ancien lock file pour éviter les conflits
+rm -f .terraform.lock.hcl
+
+# Initialisation Terraform
+terraform init \
+  -backend-config="path=${STATE_FILE}" \
+  -input=false
+
+# Exécution du plan Terraform
+terraform apply \
+  -var="vault_token=${VAULT_TOKEN}" \
+  -var-file="$TFVARS_FILE" \
+  -auto-approve
+
+# Création ou mise à jour de l'hôte dans AWX (toujours exécutée)
+echo "🔎 Vérification de l'hôte ${VM_NAME} dans AWX..."
+
+HOST_ID=$(curl -sk -H "Authorization: Bearer ${AWX_TOKEN}" \
+  "${AWX_URL}/api/v2/hosts/?name=${VM_NAME}" | jq -r '.results[0].id // empty')
+
+if [[ -z "$HOST_ID" ]]; then
+  echo "➕ Création de l'hôte ${VM_NAME} dans AWX..."
+
+  VARS=$(cat <<EOF
+---
+vmname: ${VM_NAME}
+ansible_host: ${VM_IP}
+ansible_connection: winrm
+ansible_port: 5985
+ansible_winrm_scheme: http
+ansible_winrm_transport: basic
+ansible_winrm_server_cert_validation: ignore
+EOF
+)
+
+  curl -sk -X POST "${AWX_URL}/api/v2/hosts/" \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer ${AWX_TOKEN}" \
+    -d "{
+      \"name\": \"${VM_NAME}\",
+      \"inventory\": ${AWX_INVENTORY_ID},
+      \"enabled\": true,
+      \"variables\": $(jq -Rs <<< "$VARS")
+    }"
+else
+  echo "ℹ️ Hôte ${VM_NAME} déjà existant dans AWX (ID=${HOST_ID})"
+fi
+
+# Vérifie si un disque additionnel est requis
+HAS_DISK=$(jq -r ".vms[\"$VM_NAME\"].additional_disk_gb // empty" "$TFVARS_FILE")
+
+if [[ -n "$HAS_DISK" ]]; then
+  echo "🔧 Disque additionnel détecté : ${HAS_DISK} Go"
+
+  echo "🚀 Déclenchement du job AWX pour ${VM_NAME}..."
+  curl -sk -X POST "${AWX_URL}/api/v2/job_templates/${AWX_TEMPLATE_ID}/launch/" \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer ${AWX_TOKEN}" \
+    -d "{
+      \"extra_vars\": {
+        \"target_host\": \"${VM_NAME}\"
+      }
+    }"
+else
+  echo "✅ Aucun disque additionnel à configurer. Pas de job AWX déclenché."
+fi
+
+echo "🎉 Fin du job Jenkins pour ${VM_NAME}"
+```
